@@ -924,4 +924,43 @@ describe('LiteLayer', () => {
       wrapper.unmount()
     }
   })
+
+  test('keeps the dragged position when the layer re-renders mid-drag', async () => {
+    const { wrapper } = mountLayer({ id: 'drag-rerender-layer', title: 'Drag Rerender' })
+    await wrapper.vm.$nextTick()
+    await new Promise(requestAnimationFrame)
+    await wrapper.vm.$nextTick()
+
+    const header = document.body.querySelector<HTMLElement>('.lite-layer__window-header')!
+    const windowEl = document.body.querySelector<HTMLElement>('.lite-layer__window')!
+    const layerEl = document.body.querySelector<HTMLElement>('.lite-layer')!
+    Object.defineProperty(windowEl, 'offsetWidth', { configurable: true, value: 300 })
+    Object.defineProperty(windowEl, 'offsetHeight', { configurable: true, value: 200 })
+    Object.defineProperty(windowEl, 'offsetLeft', { configurable: true, value: 50 })
+    Object.defineProperty(windowEl, 'offsetTop', { configurable: true, value: 60 })
+    Object.defineProperty(layerEl, 'clientWidth', { configurable: true, value: 1000 })
+    Object.defineProperty(layerEl, 'clientHeight', { configurable: true, value: 800 })
+
+    try {
+      header.dispatchEvent(
+        new MouseEvent('mousedown', { bubbles: true, button: 0, clientX: 100, clientY: 100 })
+      )
+      document.dispatchEvent(new MouseEvent('mousemove', { clientX: 250, clientY: 190 }))
+      await new Promise(requestAnimationFrame)
+
+      expect(windowEl.style.left).toBe('200px')
+      expect(windowEl.style.top).toBe('150px')
+
+      // An unrelated prop update forces the window :style binding to patch
+      // again while the drag is still active.
+      await wrapper.setProps({ title: 'Drag Rerender Updated' })
+      await wrapper.vm.$nextTick()
+
+      expect(windowEl.style.left).toBe('200px')
+      expect(windowEl.style.top).toBe('150px')
+    } finally {
+      document.dispatchEvent(new MouseEvent('mouseup'))
+      wrapper.unmount()
+    }
+  })
 })

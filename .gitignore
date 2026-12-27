@@ -34,3 +34,7 @@ coverage
 docs/.vitepress/cache/
 vite.config.ts.timestamp-*.mjs
 nul
+
+# Local agent tool state
+.dsh-meow/
+.structgraph/

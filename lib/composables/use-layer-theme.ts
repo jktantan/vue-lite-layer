@@ -1,22 +1,94 @@
-import { computed, onMounted, onUnmounted, ref, type CSSProperties } from 'vue'
+import { computed, onScopeDispose, ref, watch, type CSSProperties } from 'vue'
+import { THEME_COLOR_TYPES, THEME_VAR_PREFIX } from '@lib/core/theme-tokens'
 import type {
   LayerComponentSize,
   LayerTheme,
-  LayerThemeColorType,
   LayerThemeConfig,
   LayerThemeMode
 } from '@lib/types/theme'
 
-const THEME_VAR_PREFIX = '--lite-layer-'
 const DEFAULT_SIZE: LayerComponentSize = 'default'
-const COLOR_TYPES: readonly LayerThemeColorType[] = [
-  'primary',
-  'success',
-  'warning',
-  'danger',
-  'error',
-  'info'
-]
+
+/** Per-layer callbacks notified by the single module-level DOM/theme watcher. */
+interface ThemeEnvironmentSubscriber {
+  onSystemChange: (isDark: boolean) => void
+  onHostChange: (isDark: boolean) => void
+}
+
+const subscribers = new Set<ThemeEnvironmentSubscriber>()
+let mediaQuery: MediaQueryList | null = null
+let mutationObserver: MutationObserver | null = null
+
+const readHostDark = (): boolean => {
+  if (typeof document === 'undefined') return false
+  const root = document.documentElement
+  return (
+    root.classList.contains('dark') ||
+    root.getAttribute('data-theme') === 'dark' ||
+    root.getAttribute('data-color-mode') === 'dark'
+  )
+}
+
+const notifyHostTheme = (): void => {
+  const isDark = readHostDark()
+  for (const subscriber of [...subscribers]) subscriber.onHostChange(isDark)
+}
+
+const handleMediaChange = (event: MediaQueryListEvent): void => {
+  for (const subscriber of [...subscribers]) subscriber.onSystemChange(event.matches)
+}
+
+const startEnvironment = (): void => {
+  if (!mediaQuery && typeof window.matchMedia === 'function') {
+    mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleMediaChange)
+    } else {
+      // 兼容旧版 Safari / Older Safari fallback
+      mediaQuery.addListener(handleMediaChange)
+    }
+  }
+  if (!mutationObserver && typeof MutationObserver !== 'undefined') {
+    mutationObserver = new MutationObserver(notifyHostTheme)
+    mutationObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'data-theme', 'data-color-mode']
+    })
+  }
+}
+
+const stopEnvironment = (): void => {
+  if (mediaQuery) {
+    if (typeof mediaQuery.removeEventListener === 'function') {
+      mediaQuery.removeEventListener('change', handleMediaChange)
+    } else {
+      mediaQuery.removeListener(handleMediaChange)
+    }
+    mediaQuery = null
+  }
+  mutationObserver?.disconnect()
+  mutationObserver = null
+}
+
+/**
+ * Joins the shared media-query / host-attribute watcher. The underlying
+ * browser resources are created for the first subscriber and released when
+ * the last subscriber leaves, so any number of layers costs one watcher.
+ */
+const subscribeThemeEnvironment = (subscriber: ThemeEnvironmentSubscriber): (() => void) => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return () => {}
+
+  subscribers.add(subscriber)
+  if (subscribers.size === 1) startEnvironment()
+  // A late subscriber still needs the current values immediately.
+  subscriber.onHostChange(readHostDark())
+  if (mediaQuery) subscriber.onSystemChange(mediaQuery.matches)
+
+  return () => {
+    if (!subscribers.delete(subscriber)) return
+    if (subscribers.size === 0) stopEnvironment()
+  }
+}
 
 /** 把字符串/对象两种写法归一化成对象 / Normalize string/object shorthands into one config object */
 const normalizeTheme = (theme?: LayerTheme): LayerThemeConfig => {
@@ -44,64 +116,36 @@ const normalizeTheme = (theme?: LayerTheme): LayerThemeConfig => {
 export default function useLayerTheme(getTheme: () => LayerTheme | undefined) {
   const systemDark = ref(false)
   const hostDark = ref(false)
-  let mediaQuery: MediaQueryList | null = null
-  let mutationObserver: MutationObserver | null = null
-
-  /** 读取宿主是否声明了深色模式 / Read whether the host declares dark mode */
-  const syncHostTheme = (): void => {
-    if (typeof document === 'undefined') return
-    const root = document.documentElement
-    hostDark.value =
-      root.classList.contains('dark') ||
-      root.getAttribute('data-theme') === 'dark' ||
-      root.getAttribute('data-color-mode') === 'dark'
-  }
-
-  const handleMediaChange = (event: MediaQueryListEvent): void => {
-    systemDark.value = event.matches
-  }
-
-  onMounted(() => {
-    if (typeof window === 'undefined') return
-
-    mediaQuery =
-      typeof window.matchMedia === 'function'
-        ? window.matchMedia('(prefers-color-scheme: dark)')
-        : null
-    if (mediaQuery) {
-      systemDark.value = mediaQuery.matches
-      if (typeof mediaQuery.addEventListener === 'function') {
-        mediaQuery.addEventListener('change', handleMediaChange)
-      } else {
-        // 兼容旧版 Safari / Older Safari fallback
-        mediaQuery.addListener(handleMediaChange)
-      }
-    }
-
-    syncHostTheme()
-    if (typeof MutationObserver !== 'undefined') {
-      mutationObserver = new MutationObserver(syncHostTheme)
-      mutationObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['class', 'data-theme', 'data-color-mode']
-      })
-    }
-  })
-
-  onUnmounted(() => {
-    if (mediaQuery) {
-      if (typeof mediaQuery.removeEventListener === 'function') {
-        mediaQuery.removeEventListener('change', handleMediaChange)
-      } else {
-        mediaQuery.removeListener(handleMediaChange)
-      }
-      mediaQuery = null
-    }
-    mutationObserver?.disconnect()
-    mutationObserver = null
-  })
-
   const themeConfig = computed<LayerThemeConfig>(() => normalizeTheme(getTheme()))
+  let unsubscribeEnvironment: (() => void) | null = null
+
+  // Static themes never need system/host watches; `auto` subscribes lazily and
+  // releases its slot as soon as the layer leaves auto mode or unmounts.
+  watch(
+    () => themeConfig.value.mode,
+    (mode) => {
+      const shouldSubscribe = mode === 'auto'
+      if (shouldSubscribe && !unsubscribeEnvironment) {
+        unsubscribeEnvironment = subscribeThemeEnvironment({
+          onSystemChange: (isDark) => {
+            systemDark.value = isDark
+          },
+          onHostChange: (isDark) => {
+            hostDark.value = isDark
+          }
+        })
+      } else if (!shouldSubscribe && unsubscribeEnvironment) {
+        unsubscribeEnvironment()
+        unsubscribeEnvironment = null
+      }
+    },
+    { immediate: true }
+  )
+
+  onScopeDispose(() => {
+    unsubscribeEnvironment?.()
+    unsubscribeEnvironment = null
+  })
 
   /**
    * 实际生效的主题名 / Resolved theme name
@@ -124,7 +168,7 @@ export default function useLayerTheme(getTheme: () => LayerTheme | undefined) {
     const colors = themeConfig.value.colors
 
     if (colors) {
-      for (const type of COLOR_TYPES) {
+      for (const type of THEME_COLOR_TYPES) {
         const value = colors[type]
         if (typeof value === 'string' && value.trim()) {
           style[`${THEME_VAR_PREFIX}color-${type}`] = value

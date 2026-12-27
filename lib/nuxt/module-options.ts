@@ -4,6 +4,7 @@ import {
   type PositionPresetValue,
   type WindowSize
 } from '../types/layer'
+import { THEME_COLOR_TYPES, THEME_SIZES, THEME_VAR_PREFIX } from '../core/theme-tokens'
 import type {
   LayerComponentSize,
   LayerTheme,
@@ -47,16 +48,8 @@ type SerializableValue =
   SerializablePrimitive | SerializableValue[] | { [key: string]: SerializableValue }
 
 const POSITION_PRESET_VALUES = new Set<string>(Object.values(PositionPreset))
-const THEME_SIZES = new Set<string>(['small', 'default', 'large'])
-const THEME_COLOR_TYPES = new Set<string>([
-  'primary',
-  'success',
-  'warning',
-  'danger',
-  'error',
-  'info'
-])
-const THEME_VAR_PREFIX = '--lite-layer-'
+const THEME_SIZES_SET = new Set<string>(THEME_SIZES)
+const THEME_COLOR_TYPES_SET = new Set<string>(THEME_COLOR_TYPES)
 
 const warnInvalidOption = (path: string, expected: string): void => {
   console.warn(
@@ -205,14 +198,14 @@ const pickTheme = (theme: unknown): LayerTheme | undefined => {
     picked.mode = theme.mode.trim()
   }
 
-  if (typeof theme.size === 'string' && THEME_SIZES.has(theme.size)) {
+  if (typeof theme.size === 'string' && THEME_SIZES_SET.has(theme.size)) {
     picked.size = theme.size as LayerComponentSize
   }
 
   if (isPlainObject(theme.colors)) {
     const colors: LayerThemeColors = {}
     for (const [type, value] of Object.entries(theme.colors)) {
-      if (!THEME_COLOR_TYPES.has(type)) continue
+      if (!THEME_COLOR_TYPES_SET.has(type)) continue
       if (typeof value !== 'string' || !value.trim()) continue
       colors[type as keyof LayerThemeColors] = value
     }
@@ -232,36 +225,119 @@ const pickTheme = (theme: unknown): LayerTheme | undefined => {
   return Object.keys(picked).length > 0 ? picked : undefined
 }
 
+const isThemeOption = (value: unknown): boolean => {
+  return typeof value === 'string' || isPlainObject(value)
+}
+
+interface ModuleOptionRule {
+  key: keyof ModuleOptions | 'css'
+  expected: string
+  isValid: (value: unknown) => boolean
+  /** Build-time only options stay out of runtimeConfig. */
+  serialize?: boolean
+  pick?: (value: unknown) => unknown
+}
+
+/**
+ * Single source of truth for module option validation and serialization.
+ * Adding an option means adding one row here (plus its type in ModuleOptions),
+ * instead of touching three parallel if/spread chains.
+ */
+const MODULE_OPTION_RULES: readonly ModuleOptionRule[] = [
+  { key: 'footer', expected: 'boolean or string', isValid: isFooterOption },
+  { key: 'shade', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'shadeClose', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'maxWidth', expected: 'a string', isValid: isStringOption },
+  { key: 'maxHeight', expected: 'a string', isValid: isStringOption },
+  {
+    key: 'size',
+    expected: 'an object with optional string width and height',
+    isValid: (value) => pickWindowSize(value) !== undefined,
+    pick: pickWindowSize
+  },
+  {
+    key: 'location',
+    expected: 'a PositionPreset value or an object with string top and left',
+    isValid: (value) => pickLocation(value) !== undefined,
+    pick: pickLocation
+  },
+  { key: 'teleport', expected: 'a string', isValid: isStringOption },
+  { key: 'max', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'min', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'close', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'closeOnOk', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'closeOnEsc', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'trapFocus', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'restoreFocus', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'banner', expected: 'a boolean', isValid: isBooleanOption },
+  { key: 'css', expected: 'a boolean', isValid: isBooleanOption, serialize: false },
+  { key: 'i18n', expected: 'an object', isValid: isPlainObject, pick: pickSerializableI18n },
+  {
+    key: 'theme',
+    expected: 'a theme name string or an object',
+    isValid: isThemeOption,
+    pick: pickTheme
+  }
+]
+
 export const pickSerializableModuleOptions = (options: unknown): ModuleOptions => {
   const optionsRecord = toOptionsRecord(options)
   if (optionsRecord === undefined) return {}
 
-  const size = pickWindowSize(optionsRecord.size)
-  const location = pickLocation(optionsRecord.location)
-  const i18n = pickSerializableI18n(optionsRecord.i18n)
-  const theme = pickTheme(optionsRecord.theme)
+  const picked: Record<string, unknown> = {}
+  for (const rule of MODULE_OPTION_RULES) {
+    if (rule.serialize === false) continue
+    const value = optionsRecord[rule.key]
+    if (value === undefined || !rule.isValid(value)) continue
+    const pickedValue = rule.pick ? rule.pick(value) : value
+    if (pickedValue !== undefined) picked[rule.key] = pickedValue
+  }
 
-  return {
-    ...(isFooterOption(optionsRecord.footer) ? { footer: optionsRecord.footer } : {}),
-    ...(isBooleanOption(optionsRecord.shade) ? { shade: optionsRecord.shade } : {}),
-    ...(isBooleanOption(optionsRecord.shadeClose) ? { shadeClose: optionsRecord.shadeClose } : {}),
-    ...(isStringOption(optionsRecord.maxWidth) ? { maxWidth: optionsRecord.maxWidth } : {}),
-    ...(isStringOption(optionsRecord.maxHeight) ? { maxHeight: optionsRecord.maxHeight } : {}),
-    ...(size !== undefined ? { size } : {}),
-    ...(location !== undefined ? { location } : {}),
-    ...(isStringOption(optionsRecord.teleport) ? { teleport: optionsRecord.teleport } : {}),
-    ...(isBooleanOption(optionsRecord.max) ? { max: optionsRecord.max } : {}),
-    ...(isBooleanOption(optionsRecord.min) ? { min: optionsRecord.min } : {}),
-    ...(isBooleanOption(optionsRecord.close) ? { close: optionsRecord.close } : {}),
-    ...(isBooleanOption(optionsRecord.closeOnOk) ? { closeOnOk: optionsRecord.closeOnOk } : {}),
-    ...(isBooleanOption(optionsRecord.closeOnEsc) ? { closeOnEsc: optionsRecord.closeOnEsc } : {}),
-    ...(isBooleanOption(optionsRecord.trapFocus) ? { trapFocus: optionsRecord.trapFocus } : {}),
-    ...(isBooleanOption(optionsRecord.restoreFocus)
-      ? { restoreFocus: optionsRecord.restoreFocus }
-      : {}),
-    ...(isBooleanOption(optionsRecord.banner) ? { banner: optionsRecord.banner } : {}),
-    ...(i18n !== undefined ? { i18n } : {}),
-    ...(theme !== undefined ? { theme } : {})
+  return picked as ModuleOptions
+}
+
+const warnInvalidI18n = (i18n: ModuleOptionsRecord): void => {
+  if (i18n.locale !== undefined && !isStringOption(i18n.locale)) {
+    warnInvalidOption('i18n.locale', 'a string')
+  }
+  if (i18n.messages !== undefined && !isLocaleMessages(i18n.messages)) {
+    warnInvalidOption('i18n.messages', 'a JSON-serializable locale messages object')
+  }
+}
+
+const warnInvalidTheme = (theme: unknown): void => {
+  if (typeof theme === 'string' || !isPlainObject(theme)) return
+
+  if (theme.mode !== undefined && !isStringOption(theme.mode)) {
+    warnInvalidOption('theme.mode', 'a string')
+  }
+
+  if (theme.size !== undefined && (!isStringOption(theme.size) || !THEME_SIZES_SET.has(theme.size))) {
+    warnInvalidOption('theme.size', "'small', 'default' or 'large'")
+  }
+
+  if (theme.colors !== undefined && !isPlainObject(theme.colors)) {
+    warnInvalidOption('theme.colors', 'an object')
+  } else if (isPlainObject(theme.colors)) {
+    for (const [type, value] of Object.entries(theme.colors)) {
+      if (!THEME_COLOR_TYPES_SET.has(type)) {
+        warnInvalidOption(`theme.colors.${type}`, 'a known semantic color type')
+      } else if (!isStringOption(value)) {
+        warnInvalidOption(`theme.colors.${type}`, 'a string')
+      }
+    }
+  }
+
+  if (theme.vars !== undefined && !isPlainObject(theme.vars)) {
+    warnInvalidOption('theme.vars', 'an object')
+  } else if (isPlainObject(theme.vars)) {
+    for (const [name, value] of Object.entries(theme.vars)) {
+      if (!name.startsWith(THEME_VAR_PREFIX)) {
+        warnInvalidOption('theme.vars', `CSS variables starting with '${THEME_VAR_PREFIX}'`)
+      } else if (!isStringOption(value)) {
+        warnInvalidOption(`theme.vars.${name}`, 'a string')
+      }
+    }
   }
 }
 
@@ -274,132 +350,19 @@ export const warnUnsupportedModuleOptions = (options: unknown): void => {
     return
   }
 
-  if (optionsRecord.footer !== undefined && !isFooterOption(optionsRecord.footer)) {
-    warnInvalidOption('footer', 'boolean or string')
-  }
+  for (const rule of MODULE_OPTION_RULES) {
+    const value = optionsRecord[rule.key]
+    if (value === undefined) continue
 
-  if (optionsRecord.shade !== undefined && !isBooleanOption(optionsRecord.shade)) {
-    warnInvalidOption('shade', 'a boolean')
-  }
-
-  if (optionsRecord.shadeClose !== undefined && !isBooleanOption(optionsRecord.shadeClose)) {
-    warnInvalidOption('shadeClose', 'a boolean')
-  }
-
-  if (optionsRecord.maxWidth !== undefined && !isStringOption(optionsRecord.maxWidth)) {
-    warnInvalidOption('maxWidth', 'a string')
-  }
-
-  if (optionsRecord.maxHeight !== undefined && !isStringOption(optionsRecord.maxHeight)) {
-    warnInvalidOption('maxHeight', 'a string')
-  }
-
-  if (optionsRecord.size !== undefined && pickWindowSize(optionsRecord.size) === undefined) {
-    warnInvalidOption('size', 'an object with optional string width and height')
-  }
-
-  if (optionsRecord.location !== undefined && pickLocation(optionsRecord.location) === undefined) {
-    warnInvalidOption('location', 'a PositionPreset value or an object with string top and left')
-  }
-
-  if (optionsRecord.teleport !== undefined && !isStringOption(optionsRecord.teleport)) {
-    warnInvalidOption('teleport', 'a string')
-  }
-
-  if (optionsRecord.max !== undefined && !isBooleanOption(optionsRecord.max)) {
-    warnInvalidOption('max', 'a boolean')
-  }
-
-  if (optionsRecord.min !== undefined && !isBooleanOption(optionsRecord.min)) {
-    warnInvalidOption('min', 'a boolean')
-  }
-
-  if (optionsRecord.close !== undefined && !isBooleanOption(optionsRecord.close)) {
-    warnInvalidOption('close', 'a boolean')
-  }
-
-  if (optionsRecord.closeOnOk !== undefined && !isBooleanOption(optionsRecord.closeOnOk)) {
-    warnInvalidOption('closeOnOk', 'a boolean')
-  }
-
-  if (optionsRecord.closeOnEsc !== undefined && !isBooleanOption(optionsRecord.closeOnEsc)) {
-    warnInvalidOption('closeOnEsc', 'a boolean')
-  }
-
-  if (optionsRecord.trapFocus !== undefined && !isBooleanOption(optionsRecord.trapFocus)) {
-    warnInvalidOption('trapFocus', 'a boolean')
-  }
-
-  if (optionsRecord.restoreFocus !== undefined && !isBooleanOption(optionsRecord.restoreFocus)) {
-    warnInvalidOption('restoreFocus', 'a boolean')
-  }
-
-  if (optionsRecord.banner !== undefined && !isBooleanOption(optionsRecord.banner)) {
-    warnInvalidOption('banner', 'a boolean')
-  }
-
-  if (optionsRecord.css !== undefined && !isBooleanOption(optionsRecord.css)) {
-    warnInvalidOption('css', 'a boolean')
-  }
-
-  if (optionsRecord.i18n !== undefined && !isPlainObject(optionsRecord.i18n)) {
-    warnInvalidOption('i18n', 'an object')
-    return
-  }
-
-  if (isPlainObject(optionsRecord.i18n)) {
-    if (optionsRecord.i18n.locale !== undefined && !isStringOption(optionsRecord.i18n.locale)) {
-      warnInvalidOption('i18n.locale', 'a string')
+    if (!rule.isValid(value)) {
+      warnInvalidOption(rule.key, rule.expected)
+      continue
     }
 
-    if (
-      optionsRecord.i18n.messages !== undefined &&
-      !isLocaleMessages(optionsRecord.i18n.messages)
-    ) {
-      warnInvalidOption('i18n.messages', 'a JSON-serializable locale messages object')
-    }
-  }
-
-  if (optionsRecord.theme !== undefined) {
-    const theme = optionsRecord.theme
-
-    if (typeof theme !== 'string' && !isPlainObject(theme)) {
-      warnInvalidOption('theme', 'a theme name string or an object')
-      return
-    }
-
-    if (!isPlainObject(theme)) return
-
-    if (theme.mode !== undefined && !isStringOption(theme.mode)) {
-      warnInvalidOption('theme.mode', 'a string')
-    }
-
-    if (theme.size !== undefined && (!isStringOption(theme.size) || !THEME_SIZES.has(theme.size))) {
-      warnInvalidOption('theme.size', "'small', 'default' or 'large'")
-    }
-
-    if (theme.colors !== undefined && !isPlainObject(theme.colors)) {
-      warnInvalidOption('theme.colors', 'an object')
-    } else if (isPlainObject(theme.colors)) {
-      for (const [type, value] of Object.entries(theme.colors)) {
-        if (!THEME_COLOR_TYPES.has(type)) {
-          warnInvalidOption(`theme.colors.${type}`, 'a known semantic color type')
-        } else if (!isStringOption(value)) {
-          warnInvalidOption(`theme.colors.${type}`, 'a string')
-        }
-      }
-    }
-
-    if (theme.vars !== undefined && !isPlainObject(theme.vars)) {
-      warnInvalidOption('theme.vars', 'an object')
-    } else if (isPlainObject(theme.vars)) {
-      for (const [name, value] of Object.entries(theme.vars)) {
-        if (!name.startsWith(THEME_VAR_PREFIX)) {
-          warnInvalidOption('theme.vars', `CSS variables starting with '${THEME_VAR_PREFIX}'`)
-        } else if (!isStringOption(value)) {
-          warnInvalidOption(`theme.vars.${name}`, 'a string')
-        }
-      }
+    if (rule.key === 'i18n' && isPlainObject(value)) {
+      warnInvalidI18n(value)
+    } else if (rule.key === 'theme') {
+      warnInvalidTheme(value)
     }
   }
 }

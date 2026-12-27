@@ -8,6 +8,9 @@
  * Drag range is constrained within container element, dragging is disabled when maximized.
  */
 interface DragSizeHelper {
+  /** Syncs one throttled drag frame to the reactive layout model and DOM. */
+  setDraggedPosition: (windowEl: HTMLElement, left: number, top: number) => void
+  /** Stores the final position after the drag session ends. */
   setCurrentPosition: (windowEl: HTMLElement | undefined | null) => void
 }
 
@@ -38,10 +41,9 @@ export default () => {
     return Math.max(0, value)
   }
 
-  const writePosition = (windowEl: HTMLElement): void => {
+  const writePosition = (windowEl: HTMLElement, sizeHelper: DragSizeHelper): void => {
     animationFrame = 0
-    windowEl.style.left = `${nextLeft}px`
-    windowEl.style.top = `${nextTop}px`
+    sizeHelper.setDraggedPosition(windowEl, nextLeft, nextTop)
   }
 
   /**
@@ -65,6 +67,10 @@ export default () => {
       // Only the primary button starts a drag. Right/middle clicks should keep
       // their native behaviour (context menu, autoscroll, etc.).
       if (e.button !== 0) return
+
+      // A previous drag should have ended on mouseup, but never leave its
+      // document listeners behind if that event was lost.
+      activeCleanup?.()
 
       const containerSize = {
         height: containerEl.clientHeight || containerEl.offsetHeight,
@@ -93,7 +99,7 @@ export default () => {
         nextTop = clampDragPosition(e.clientY - bounds.offsetY, bounds.maxY)
 
         if (!animationFrame) {
-          animationFrame = requestAnimationFrame(() => writePosition(windowEl))
+          animationFrame = requestAnimationFrame(() => writePosition(windowEl, sizeHelper))
         }
       }
 
@@ -102,11 +108,11 @@ export default () => {
         document.removeEventListener('mouseup', onMouseUp)
         if (animationFrame) {
           cancelAnimationFrame(animationFrame)
-          writePosition(windowEl)
+          writePosition(windowEl, sizeHelper)
         }
         activeCleanup = null
-        // 仅在拖拽结束时同步坐标（而非每次 mousemove），减少 DOM 读取开销
-        // Only sync coordinates on drag end (not every mousemove) to reduce DOM read overhead
+        // 仅在拖拽结束时写入 currentPosition（而非每次 mousemove），减少 DOM 读取开销
+        // Only store currentPosition at drag end, avoiding DOM reads on every mousemove.
         sizeHelper.setCurrentPosition(windowEl)
       }
 

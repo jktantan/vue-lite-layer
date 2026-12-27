@@ -51,12 +51,27 @@ const getContainerSize = (el: HTMLElement): PixelSize => ({
   width: el.clientWidth || el.offsetWidth
 })
 
+const parsePixelValue = (value: string, fallback = 0): number => {
+  const parsed = Number.parseFloat(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+/**
+ * Single write frontier for the window rectangle. Every layout mutation —
+ * imperative animations, drag frames, drag-end sync, clamped positions and
+ * prop-driven updates — goes through here so the reactive `windowStyle` that
+ * Vue binds is always identical to the real inline style. A later unrelated
+ * re-render can then only write the same values back.
+ */
 const applyWindowStyle = (
   windowStyle: WindowStyle,
   windowEl: HTMLElement | undefined | null,
   nextStyle: WindowStylePatch
 ): void => {
-  Object.assign(windowStyle, nextStyle)
+  if (nextStyle.top != null) windowStyle.top = nextStyle.top
+  if (nextStyle.left != null) windowStyle.left = nextStyle.left
+  if (nextStyle.width != null) windowStyle.width = nextStyle.width
+  if (nextStyle.height != null) windowStyle.height = nextStyle.height
   if (!windowEl) return
 
   if (nextStyle.top != null) windowEl.style.top = nextStyle.top
@@ -162,28 +177,46 @@ export default (initialSize?: { width?: string; height?: string }) => {
   }
 
   /**
-   * 将窗口限制在容器边界内
-   * Constrain window within container edges
-   *
-   * @param windowEl - 弹层窗口元素 / Layer window element
-   * @param containerEl - 约束容器元素 / Constraint container element
+   * 将窗口限制在容器边界内，返回目标样式但不直接写 DOM。
+   * Constrain the window within container edges and return the target style.
    */
-  const clampToContainer = (windowEl: HTMLElement, containerEl: HTMLElement) => {
+  const clampToContainer = (windowEl: HTMLElement, containerEl: HTMLElement): WindowStylePatch => {
     const containerSize = getContainerSize(containerEl)
     const { top, left } = clampPosition(
       { top: windowEl.offsetTop, left: windowEl.offsetLeft },
       { height: windowEl.offsetHeight, width: windowEl.offsetWidth },
       containerSize
     )
-    windowEl.style.top = top + 'px'
-    windowEl.style.left = left + 'px'
+    return { top: top + 'px', left: left + 'px' }
   }
 
   /** Pending `withTransition` cleanups, drained by `dispose()` when the layer unmounts. */
   const transitionCleanups = new Set<() => void>()
-  const trackCleanup = (cleanup: (() => void) | undefined) => {
-    if (!cleanup) return
-    transitionCleanups.add(cleanup)
+
+  /**
+   * Runs a tracked transition and removes its entry from the pending set as
+   * soon as the transition completes. Long-lived layers that repeatedly
+   * maximize/restore therefore keep a bounded, normally empty cleanup set.
+   */
+  const trackTransition = (
+    windowEl: HTMLElement,
+    callback: () => void,
+    onComplete?: () => void
+  ): (() => void) => {
+    let pendingCleanup: (() => void) | null = null
+    let completed = false
+    const finish = (): void => {
+      if (completed) return
+      completed = true
+      if (pendingCleanup) transitionCleanups.delete(pendingCleanup)
+      onComplete?.()
+    }
+    const cleanup = withTransition(windowEl, callback, finish)
+    if (!completed) {
+      pendingCleanup = cleanup
+      transitionCleanups.add(cleanup)
+    }
+    return cleanup
   }
 
   /**
@@ -207,7 +240,7 @@ export default (initialSize?: { width?: string; height?: string }) => {
     }
 
     if (animated) {
-      trackCleanup(withTransition(windowEl, applySize, onComplete))
+      trackTransition(windowEl, applySize, onComplete)
     } else {
       applySize()
       onComplete?.()
@@ -233,34 +266,27 @@ export default (initialSize?: { width?: string; height?: string }) => {
     if (!windowEl || !containerEl) return
 
     // `currentPosition` may be empty (initial state) or contain stale CSS
-    // strings; `parseFloat('')` is NaN and would propagate as "NaNpx", which
-    // browsers discard, snapping the window to (0,0). Treat NaN / non-finite
-    // values as 0 so clampPosition always receives finite numbers.
-    const restoreTop = Number.isFinite(parseFloat(currentPosition.top))
-      ? parseFloat(currentPosition.top)
-      : 0
-    const restoreLeft = Number.isFinite(parseFloat(currentPosition.left))
-      ? parseFloat(currentPosition.left)
-      : 0
+    // strings; non-finite values fall back to 0 so clampPosition always
+    // receives finite numbers.
+    const restoreTop = parsePixelValue(currentPosition.top)
+    const restoreLeft = parsePixelValue(currentPosition.left)
     const { top: clampedTop, left: clampedLeft } = clampPosition(
       { top: restoreTop, left: restoreLeft },
       defaultSize,
       getContainerSize(containerEl)
     )
 
-    trackCleanup(
-      withTransition(
-        windowEl,
-        () => {
-          applyWindowStyle(windowStyle, windowEl, {
-            top: clampedTop + 'px',
-            left: clampedLeft + 'px',
-            width: defaultSize.width + 'px',
-            height: defaultSize.height + 'px'
-          })
-        },
-        onComplete
-      )
+    trackTransition(
+      windowEl,
+      () => {
+        applyWindowStyle(windowStyle, windowEl, {
+          top: clampedTop + 'px',
+          left: clampedLeft + 'px',
+          width: defaultSize.width + 'px',
+          height: defaultSize.height + 'px'
+        })
+      },
+      onComplete
     )
   }
 
@@ -279,26 +305,26 @@ export default (initialSize?: { width?: string; height?: string }) => {
   ) => {
     if (!windowEl || !containerEl) return
 
+    let target: WindowStylePatch
     if (isCustomPosition(location)) {
-      windowEl.style.top = location.top
-      windowEl.style.left = location.left
+      target = { top: location.top, left: location.left }
     } else {
       const { top, left } = getPresetPosition(location, defaultSize, getContainerSize(containerEl))
-      windowEl.style.top = top + 'px'
-      windowEl.style.left = left + 'px'
+      target = { top: top + 'px', left: left + 'px' }
     }
+    applyWindowStyle(windowStyle, windowEl, target)
 
     // Both branches clamp against the live DOM: presets can also compute
     // negative coordinates (e.g. center when the window is larger than the
     // container), and the custom branch is not guaranteed to be in-bounds.
     // 两个分支都基于实际 DOM 做 clamp：预设同样可能算出负坐标（例如窗口
     // 大于容器时的居中），自定义坐标也不保证在边界内。
-    clampToContainer(windowEl, containerEl)
-    currentPosition.top = windowEl.style.top
-    currentPosition.left = windowEl.style.left
+    applyWindowStyle(windowStyle, windowEl, clampToContainer(windowEl, containerEl))
+    currentPosition.top = windowStyle.top
+    currentPosition.left = windowStyle.left
     applyWindowStyle(windowStyle, windowEl, {
-      top: windowEl.style.top,
-      left: windowEl.style.left,
+      top: currentPosition.top,
+      left: currentPosition.left,
       width: windowEl.offsetWidth + 'px',
       height: windowEl.offsetHeight + 'px'
     })
@@ -348,10 +374,48 @@ export default (initialSize?: { width?: string; height?: string }) => {
     })
   }
 
+  /**
+   * Writes one animation frame of a drag. Keeping the reactive style in lockstep
+   * means an unrelated prop update during the drag re-renders with the dragged
+   * coordinates instead of restoring the pre-drag position.
+   */
+  const setDraggedPosition = (windowEl: HTMLElement, left: number, top: number): void => {
+    applyWindowStyle(windowStyle, windowEl, {
+      top: top + 'px',
+      left: left + 'px'
+    })
+  }
+
+  /** Explicit style writer for animations owned by LiteLayer (minimize/restore). */
+  const writeWindowStyle = (
+    windowEl: HTMLElement | undefined | null,
+    patch: WindowStylePatch
+  ): void => {
+    applyWindowStyle(windowStyle, windowEl, patch)
+  }
+
   /** Clear pending transition timers/listeners when the owning layer unmounts. */
   const dispose = (): void => {
     for (const cleanup of transitionCleanups) cleanup()
     transitionCleanups.clear()
+  }
+
+  const createProbe = (
+    containerEl: HTMLElement,
+    configure: (probe: HTMLDivElement) => void
+  ): HTMLDivElement | null => {
+    if (typeof document === 'undefined') return null
+
+    const probe = document.createElement('div')
+    probe.setAttribute('aria-hidden', 'true')
+    probe.style.position = 'absolute'
+    probe.style.visibility = 'hidden'
+    probe.style.pointerEvents = 'none'
+    probe.style.top = '0'
+    probe.style.left = '0'
+    configure(probe)
+    containerEl.appendChild(probe)
+    return probe
   }
 
   /**
@@ -365,22 +429,15 @@ export default (initialSize?: { width?: string; height?: string }) => {
     maxWidth?: string,
     maxHeight?: string
   ): PixelSize => {
-    if (typeof document === 'undefined') return { height: 0, width: 0 }
+    const probe = createProbe(containerEl, (el) => {
+      el.style.boxSizing = 'border-box'
+      if (size.width) el.style.width = size.width
+      if (size.height) el.style.height = size.height
+      if (maxWidth && maxWidth !== 'none') el.style.maxWidth = maxWidth
+      if (maxHeight && maxHeight !== 'none') el.style.maxHeight = maxHeight
+    })
+    if (!probe) return { height: 0, width: 0 }
 
-    const probe = document.createElement('div')
-    probe.setAttribute('aria-hidden', 'true')
-    probe.style.position = 'absolute'
-    probe.style.visibility = 'hidden'
-    probe.style.pointerEvents = 'none'
-    probe.style.boxSizing = 'border-box'
-    probe.style.top = '0'
-    probe.style.left = '0'
-    if (size.width) probe.style.width = size.width
-    if (size.height) probe.style.height = size.height
-    if (maxWidth && maxWidth !== 'none') probe.style.maxWidth = maxWidth
-    if (maxHeight && maxHeight !== 'none') probe.style.maxHeight = maxHeight
-
-    containerEl.appendChild(probe)
     const measured = { height: probe.offsetHeight, width: probe.offsetWidth }
     probe.remove()
     return measured
@@ -388,19 +445,14 @@ export default (initialSize?: { width?: string; height?: string }) => {
 
   /** Resolves custom CSS top/left values against the container. */
   const measurePosition = (position: Position, containerEl: HTMLElement): NumericPosition => {
-    if (typeof document === 'undefined') return { top: 0, left: 0 }
+    const probe = createProbe(containerEl, (el) => {
+      el.style.width = '0'
+      el.style.height = '0'
+      el.style.top = position.top
+      el.style.left = position.left
+    })
+    if (!probe) return { top: 0, left: 0 }
 
-    const probe = document.createElement('div')
-    probe.setAttribute('aria-hidden', 'true')
-    probe.style.position = 'absolute'
-    probe.style.visibility = 'hidden'
-    probe.style.pointerEvents = 'none'
-    probe.style.width = '0'
-    probe.style.height = '0'
-    probe.style.top = position.top
-    probe.style.left = position.left
-
-    containerEl.appendChild(probe)
     const measured = { top: probe.offsetTop, left: probe.offsetLeft }
     probe.remove()
     return measured
@@ -435,12 +487,12 @@ export default (initialSize?: { width?: string; height?: string }) => {
       if (measured.height > 0) defaultSize.height = measured.height
     }
 
-    if (options.storeStyle) Object.assign(windowStyle, nextSize)
+    if (options.storeStyle) applyWindowStyle(windowStyle, null, nextSize)
     if (!options.applyToWindow || !windowEl) return
 
     applyWindowStyle(windowStyle, windowEl, nextSize)
     if (containerEl) {
-      clampToContainer(windowEl, containerEl)
+      applyWindowStyle(windowStyle, windowEl, clampToContainer(windowEl, containerEl))
       setCurrentPosition(windowEl)
     }
   }
@@ -463,9 +515,10 @@ export default (initialSize?: { width?: string; height?: string }) => {
 
     currentPosition.top = `${top}px`
     currentPosition.left = `${left}px`
-    if (options.storeStyle) Object.assign(windowStyle, currentPosition)
+    const nextPosition = { top: currentPosition.top, left: currentPosition.left }
+    if (options.storeStyle) applyWindowStyle(windowStyle, null, nextPosition)
     if (!options.applyToWindow || !windowEl) return
-    applyWindowStyle(windowStyle, windowEl, currentPosition)
+    applyWindowStyle(windowStyle, windowEl, nextPosition)
   }
 
   return {
@@ -476,6 +529,9 @@ export default (initialSize?: { width?: string; height?: string }) => {
     setMaximumSize,
     initPosition,
     setCurrentPosition,
+    setDraggedPosition,
+    writeWindowStyle,
+    runTransition: trackTransition,
     applySize,
     applyPosition,
     dispose
