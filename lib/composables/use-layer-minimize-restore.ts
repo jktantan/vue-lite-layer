@@ -39,9 +39,10 @@ const rectToStyle = (rect: DockRect): WindowStyle => ({
  * Window state machine for maximize, minimize-to-dock and restore.
  *
  * The reactive `windowStyle` owned by useLayerSize is the single source of
- * truth for the animated rectangle. Every frame writes through
- * `layerSize.writeWindowStyle`, so a Vue re-render during an animation patches
- * the same values instead of clobbering the transition target.
+ * truth for the window rectangle. Layout writes go through
+ * `layerSize.writeWindowStyle`; animations only add temporary translate/scale
+ * on top (FLIP), so a Vue re-render during an animation patches the same final
+ * layout values and never interrupts the compositor transition.
  */
 export const useLayerMinimizeRestore = ({
   id,
@@ -80,11 +81,11 @@ export const useLayerMinimizeRestore = ({
     if (isDisposed() || isUnmounted.value || isMinimizing.value) return
 
     if (isMinimized.value) {
-      // 恢复路径与 handleMinimize 对称：窗口先从隐藏态钉到 dock 矩形，显示后
-      // 再由 runTransition 飞回最小化前记录的原位/原尺寸。
-      // Restore mirrors minimize: pin the hidden window to the dock rect, show
-      // it, then fly back to the pre-minimize rect (kept in windowStyle while
-      // the window was minimized).
+      // 恢复：先保存最小化前的布局（origin），把隐藏窗口钉到 dock 矩形，
+      // 显示后由 FLIP 从 dock 的视觉位置/尺寸过渡回 origin 并提交为最终布局。
+      // Restore: save the pre-minimize layout (origin), pin the hidden window to
+      // the dock rect, then once visible FLIP back to origin and commit it as
+      // the final layout.
       isMaximized.value = maximizedBeforeMinimize.value
       const windowEl = windowRef.value
       if (!windowEl) {
@@ -95,10 +96,6 @@ export const useLayerMinimizeRestore = ({
       }
 
       const origin: WindowStyle = { ...layerSize.windowStyle }
-      // 同步写回响应式模型与 DOM：此刻元素仍隐藏，但下一帧显示时已在 dock
-      // 位置，且之后任何重渲染也只会写同一个起点矩形。
-      // Write to both the reactive model and DOM while hidden so showing the
-      // window starts at the dock rect and re-renders keep that start rect.
       layerSize.writeWindowStyle(windowEl, rectToStyle(dockItemRect.value))
       isMinimized.value = false
 
@@ -106,21 +103,22 @@ export const useLayerMinimizeRestore = ({
         if (isDisposed() || isUnmounted.value) return
         const el = windowRef.value
         if (!el) return
-        // 强制一次 reflow，让渲染层写好的起点矩形成为“当前样式”，否则
-        // display:none → 显示与改目标可能落在同一帧，浏览器会跳过补间。
-        // Force one reflow so the dock start rect is the current style before
-        // the browser sees the target rect; otherwise the transition is skipped.
-        void el.offsetWidth
+        const finishRestore = (focus: boolean): void => {
+          if (isDisposed() || isUnmounted.value) return
+          releaseDock()
+          if (focus) focusWindow()
+        }
+        // withTransition measures the visible dock rect, commits `origin` as the
+        // final layout synchronously, then transitions only translate/scale.
         layerSize.runTransition(
           el,
           () => {
             layerSize.writeWindowStyle(el, origin)
           },
-          () => {
-            if (isDisposed() || isUnmounted.value) return
-            releaseDock()
-            focusWindow()
-          }
+          () => finishRestore(true),
+          // A new maximize/minimize may supersede this flight; the dock must
+          // still be released even though the restore never "completed".
+          () => finishRestore(false)
         )
       })
       return
@@ -170,14 +168,6 @@ export const useLayerMinimizeRestore = ({
     // windowStyle keeps the restore target while minimized, so snapshot it first.
     const origin: WindowStyle = { ...layerSize.windowStyle }
     const dockStyle = rectToStyle(dockItemRect.value)
-    // Capture the live rect before any reactive write can schedule a re-render.
-    const liveRect = windowEl.getBoundingClientRect()
-    const liveStyle: WindowStyle = {
-      top: `${liveRect.top}px`,
-      left: `${liveRect.left}px`,
-      width: `${liveRect.width}px`,
-      height: `${liveRect.height}px`
-    }
 
     const finishMinimize = (): void => {
       if (isDisposed() || isUnmounted.value || isMinimized.value) return
@@ -191,8 +181,8 @@ export const useLayerMinimizeRestore = ({
       syncScrollLock()
     }
 
-    // Write current rect first (freeze), then transition to the dock rect.
-    layerSize.writeWindowStyle(windowEl, liveStyle)
+    // FLIP snapshots the painted window rect, commits the dock rect as the new
+    // layout immediately, and animates only translate/scale toward the dock.
     layerSize.runTransition(
       windowEl,
       () => {

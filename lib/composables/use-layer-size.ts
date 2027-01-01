@@ -81,64 +81,200 @@ const applyWindowStyle = (
 }
 
 /**
- * 临时启用位置/尺寸过渡动画，动画结束后自动移除
- * Temporarily enable position/size transition animation, automatically remove after animation ends
- *
- * 使用 setTimeout 兜底：若 transitionend 因元素移除等原因未触发，
- * 仍能可靠地清除 transition 样式，防止后续操作被干扰。
- * Uses setTimeout as fallback: if transitionend doesn't fire due to element removal etc.,
- * transition style is still reliably cleared to prevent interference with subsequent operations.
- *
- * 模块顶层导出：供 minimize/restore 过渡等需要同样节奏的代码复用。
- * Module-top exports so the minimize/restore transition (and any other consumer
- * that wants the same rhythm) can reuse the same duration/value.
+ * 窗口在视口中的矩形，用于计算 FLIP 动画的起点与终点。
+ * Viewport rectangle used as the from/to pair of a FLIP transition.
+ */
+export interface LayoutRect {
+  top: number
+  left: number
+  width: number
+  height: number
+}
+
+export interface InverseLayoutMotion {
+  translate: string
+  scale: string
+}
+
+/**
+ * 动画只过渡独立的 `translate` / `scale` 合成属性，不再逐帧过渡
+ * `top/left/width/height`（后者每帧触发布局计算）。`transform` 留给
+ * enter/leave keyframes，两种变换可以叠加。
+ * Only the independent `translate` / `scale` compositor properties are
+ * transitioned; `top/left/width/height` stay out of the transition so layout
+ * is not recalculated every frame. `transform` remains free for the
+ * enter/leave keyframes and both effects compose.
  */
 export const transitionDuration = 200
-export const transitionValue = `top ${transitionDuration}ms ease, left ${transitionDuration}ms ease, width ${transitionDuration}ms ease, height ${transitionDuration}ms ease`
+export const transitionValue = `translate ${transitionDuration}ms ease, scale ${transitionDuration}ms ease`
 
 const prefersReducedMotion = (): boolean => {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
+const measureLayoutRect = (el: HTMLElement): LayoutRect => {
+  const rect = el.getBoundingClientRect()
+  return { top: rect.top, left: rect.left, width: rect.width, height: rect.height }
+}
+
+const isUsableRect = (rect: LayoutRect): boolean =>
+  [rect.top, rect.left, rect.width, rect.height].every(Number.isFinite) &&
+  rect.width > 0 &&
+  rect.height > 0
+
+const isSameLayoutRect = (a: LayoutRect, b: LayoutRect): boolean =>
+  Math.abs(a.top - b.top) < 0.01 &&
+  Math.abs(a.left - b.left) < 0.01 &&
+  Math.abs(a.width - b.width) < 0.01 &&
+  Math.abs(a.height - b.height) < 0.01
+
+const formatMotionValue = (value: number): string => {
+  const rounded = Number(value.toFixed(4))
+  return Object.is(rounded, -0) ? '0' : String(rounded)
+}
+
 /**
- * Run a callback inside a 200ms top/left/width/height transition and clean up
- * once the transition ends (or after a `setTimeout` fallback). Returns the cleanup
- * function so the caller (typically `useLayerSize().dispose`) can cancel any
- * pending listener/timer if the owning layer unmounts mid-flight.
+ * 计算把终态布局“反演”回起点外观所需的 translate/scale。配合
+ * `transform-origin: 0 0`，元素先以终态布局渲染再从这个变换过渡到恒等变换。
+ * Computes the translate/scale that makes the final layout look like the
+ * starting rectangle. With `transform-origin: 0 0`, the element renders once
+ * in its final layout, then transitions from this inverse to identity.
+ * Returns null for zero-sized/unmeasurable elements (e.g. hidden or in jsdom).
+ */
+export const getInverseLayoutMotion = (
+  from: LayoutRect,
+  to: LayoutRect
+): InverseLayoutMotion | null => {
+  if (!isUsableRect(from) || !isUsableRect(to)) return null
+  const dx = from.left - to.left
+  const dy = from.top - to.top
+  const sx = from.width / to.width
+  const sy = from.height / to.height
+  if (![dx, dy, sx, sy].every(Number.isFinite)) return null
+  return {
+    translate: `${formatMotionValue(dx)}px ${formatMotionValue(dy)}px`,
+    scale: `${formatMotionValue(sx)} ${formatMotionValue(sy)}`
+  }
+}
+
+interface ActiveTransition {
+  cancel: () => void
+}
+
+/**
+ * 每个元素同一时刻只保留一个动画；新动画会先取消旧动画（但不调用旧的
+ * onComplete），并从旧动画当前的可视矩形起程，避免动画中途跳回布局终点。
+ * Only one transition per element is kept; starting a new one cancels the
+ * previous one without calling its onComplete, and starts from the element's
+ * currently painted rectangle so an interrupted animation does not jump.
+ */
+const activeTransitions = new WeakMap<HTMLElement, ActiveTransition>()
+
+/**
+ * 用 FLIP 执行一次位置/尺寸过渡。callback 同步写入最终布局（响应式样式与
+ * DOM 同时更新），随后只对 translate/scale 做 200ms 过渡；结束时（或
+ * setTimeout 兜底）恢复所有被临时改写的内联样式。
+ *
+ * Runs a layout change as a 200ms FLIP transition. The callback commits the
+ * final layout synchronously, then only translate/scale are transitioned.
+ * When it ends (or the fallback timer fires) every temporary inline style is
+ * restored. Returns a cleanup that cancels the transition and invokes
+ * `onCancel` instead of `onComplete`.
  */
 export const withTransition = (
   el: HTMLElement,
   callback: () => void,
-  onComplete?: () => void
+  onComplete?: () => void,
+  onCancel?: () => void
 ): (() => void) => {
-  // Respect the OS-level reduced-motion preference: apply the final layout
-  // immediately instead of animating it.
+  // Respect the OS-level reduced-motion preference: cancel any in-flight
+  // motion and apply the final layout immediately.
   if (prefersReducedMotion()) {
+    activeTransitions.get(el)?.cancel()
     callback()
     onComplete?.()
     return () => {}
   }
 
-  const previousTransition = el.style.transition
-  el.style.transition = transitionValue
-  callback()
-  let cleaned = false
+  const fromRect = measureLayoutRect(el)
+  activeTransitions.get(el)?.cancel()
+
+  const previousStyle = {
+    transition: el.style.transition,
+    translate: el.style.translate,
+    scale: el.style.scale,
+    transformOrigin: el.style.transformOrigin,
+    willChange: el.style.willChange
+  }
+  let settled = false
   let timeout: ReturnType<typeof setTimeout> | null = null
-  const cleanup = () => {
-    if (cleaned) return
-    cleaned = true
-    el.style.transition = previousTransition
+  let active: ActiveTransition | null = null
+
+  const restoreStyle = () => {
+    el.style.transition = previousStyle.transition
+    el.style.translate = previousStyle.translate
+    el.style.scale = previousStyle.scale
+    el.style.transformOrigin = previousStyle.transformOrigin
+    el.style.willChange = previousStyle.willChange
+  }
+
+  const settle = (completed: boolean) => {
+    if (settled) return
+    settled = true
+    restoreStyle()
     el.removeEventListener('transitionend', onTransitionEnd)
-    if (timeout) clearTimeout(timeout)
-    onComplete?.()
+    if (timeout !== null) clearTimeout(timeout)
+    if (active && activeTransitions.get(el) === active) activeTransitions.delete(el)
+    if (completed) onComplete?.()
+    else onCancel?.()
   }
+  const cancel = () => settle(false)
   const onTransitionEnd = (event: TransitionEvent) => {
-    if (event.target === el) cleanup()
+    if (event.target === el) settle(true)
   }
+
+  active = { cancel }
+  activeTransitions.set(el, active)
+
+  try {
+    callback()
+    const toRect = measureLayoutRect(el)
+    // Only skip the transition for two measurable, identical rectangles.
+    // Unmeasurable zero rects (hidden elements, jsdom) still take the normal
+    // timer path so cleanup remains predictable.
+    if (isUsableRect(fromRect) && isUsableRect(toRect) && isSameLayoutRect(fromRect, toRect)) {
+      settle(true)
+      return cancel
+    }
+    const motion = getInverseLayoutMotion(fromRect, toRect)
+
+    // Apply the inverse while transitions are off, force one style flush so
+    // the browser records it as the starting value, then transition to
+    // identity.
+    el.style.transition = 'none'
+    if (motion) {
+      el.style.transformOrigin = '0 0'
+      el.style.willChange = 'translate, scale'
+      el.style.translate = motion.translate
+      el.style.scale = motion.scale
+    }
+    void el.offsetWidth
+    el.style.transition = transitionValue
+    if (motion) {
+      el.style.translate = '0px 0px'
+      el.style.scale = '1 1'
+    }
+  } catch (error) {
+    // A throwing callback must not leave an orphaned entry or half-applied
+    // transition styles behind.
+    settle(false)
+    throw error
+  }
+
   el.addEventListener('transitionend', onTransitionEnd)
-  timeout = setTimeout(cleanup, transitionDuration + 50)
-  return cleanup
+  timeout = setTimeout(() => settle(true), transitionDuration + 50)
+  return cancel
 }
 
 /**
@@ -195,23 +331,36 @@ export default (initialSize?: { width?: string; height?: string }) => {
 
   /**
    * Runs a tracked transition and removes its entry from the pending set as
-   * soon as the transition completes. Long-lived layers that repeatedly
-   * maximize/restore therefore keep a bounded, normally empty cleanup set.
+   * soon as the transition completes or is superseded. Long-lived layers that
+   * repeatedly maximize/restore therefore keep a bounded, normally empty
+   * cleanup set. `onCancel` runs when another transition replaces this one,
+   * letting callers roll back state that only the completed animation should
+   * leave behind.
    */
   const trackTransition = (
     windowEl: HTMLElement,
     callback: () => void,
-    onComplete?: () => void
+    onComplete?: () => void,
+    onCancel?: () => void
   ): (() => void) => {
     let pendingCleanup: (() => void) | null = null
     let completed = false
-    const finish = (): void => {
+    const finish = (cancelled: boolean): void => {
       if (completed) return
       completed = true
-      if (pendingCleanup) transitionCleanups.delete(pendingCleanup)
-      onComplete?.()
+      if (pendingCleanup) {
+        transitionCleanups.delete(pendingCleanup)
+        pendingCleanup = null
+      }
+      if (cancelled) onCancel?.()
+      else onComplete?.()
     }
-    const cleanup = withTransition(windowEl, callback, finish)
+    const cleanup = withTransition(
+      windowEl,
+      callback,
+      () => finish(false),
+      () => finish(true)
+    )
     if (!completed) {
       pendingCleanup = cleanup
       transitionCleanups.add(cleanup)
@@ -251,12 +400,13 @@ export default (initialSize?: { width?: string; height?: string }) => {
    * 还原：恢复到之前的尺寸和位置（带动画）
    * Restore: Restore to previous size and position (with animation)
    *
-   * 注意：不能在 withTransition 之后立即调用 clampToContainer，
-   * 因为此时 DOM 仍处于最大化布局（top:0, left:0），读取 offset 会得到错误值。
-   * 改为使用已存储的 currentPosition / defaultSize 预先计算合法坐标。
-   * Note: Cannot call clampToContainer immediately after withTransition,
-   * because DOM is still in maximized layout (top:0, left:0), offset reads would be wrong.
-   * Instead, pre-calculate valid coordinates from stored currentPosition / defaultSize.
+   * 在动画开始前就用已存储的 currentPosition / defaultSize 计算好合法坐标：
+   * FLIP 会把最终布局同步写入 DOM，clampToContainer 若在动画期间读取窗口矩形，
+   * 量到的是带缩放/位移的视觉矩形而不是布局坐标。
+   * Pre-calculate valid coordinates from the stored currentPosition / defaultSize
+   * before animating. FLIP commits the final layout up front, and measuring the
+   * window while it is still transformed would return the painted rectangle
+   * rather than the layout coordinates.
    */
   const restore = (
     windowEl: HTMLElement | undefined | null,
