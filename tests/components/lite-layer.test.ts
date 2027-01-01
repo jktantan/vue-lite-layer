@@ -10,6 +10,7 @@ import type { LayerEvents } from '@lib/core/layer-events'
 import { resetScrollLockForTest } from '@lib/core/scroll-lock'
 import { PositionPreset } from '@lib/types/layer'
 import dockMetrics from '@lib/assets/style/metrics.module.scss'
+import { transitionValue } from '@lib/composables/use-layer-size'
 
 const DOCK_WIDTH = parseFloat(dockMetrics.dockItemWidth)
 const DOCK_HEIGHT = parseFloat(dockMetrics.dockItemHeight)
@@ -85,6 +86,36 @@ const mountLayer = (props: Record<string, unknown> = {}) => {
   })
 
   return { wrapper, emitter }
+}
+
+/**
+ * jsdom does no layout. Simulate getBoundingClientRect from the element's
+ * inline top/left/width/height so FLIP can measure a non-zero painted rect.
+ */
+const mockPaintedRect = (
+  el: HTMLElement,
+  fallback: { top: number; left: number; width: number; height: number }
+) => {
+  const read = (value: string, fallbackValue: number, allowZero: boolean): number => {
+    const parsed = Number.parseFloat(value)
+    return Number.isFinite(parsed) && (allowZero || parsed > 0) ? parsed : fallbackValue
+  }
+  el.getBoundingClientRect = () => {
+    const rect = {
+      top: read(el.style.top, fallback.top, true),
+      left: read(el.style.left, fallback.left, true),
+      width: read(el.style.width, fallback.width, false),
+      height: read(el.style.height, fallback.height, false)
+    }
+    return {
+      ...rect,
+      x: rect.left,
+      y: rect.top,
+      right: rect.left + rect.width,
+      bottom: rect.top + rect.height,
+      toJSON: () => ({})
+    } as DOMRect
+  }
 }
 
 describe('LiteLayer', () => {
@@ -431,9 +462,9 @@ describe('LiteLayer', () => {
       await Promise.resolve()
       // 立即断言：最小化尚未结束（--minimized 尚未应用），但过渡样式已写入
       expect(windowEl!.classList.contains('lite-layer__window--minimized')).toBe(false)
-      expect(windowEl!.style.transition).toContain('top 200ms ease')
+      expect(windowEl!.style.transition).toBe(transitionValue)
 
-      // 推进兜底定时器（覆盖 handleMinimize 的 225ms 与 withTransition 的 250ms 双重兜底）
+      // 推进 withTransition 的 250ms 兜底定时器
       vi.advanceTimersByTime(280)
       await wrapper.vm.$nextTick()
       expect(windowEl!.classList.contains('lite-layer__window--minimized')).toBe(true)
@@ -469,7 +500,7 @@ describe('LiteLayer', () => {
       // 关键断言：翻过 isMaximized 的那个 tick 之后，dock 目标仍在，没有被
       // windowStyle 覆盖回最大化尺寸。
       await wrapper.vm.$nextTick()
-      expect(windowEl.style.transition).toContain('top 200ms ease')
+      expect(windowEl.style.transition).toBe(transitionValue)
       expect(windowEl.style.left).toBe(`${DOCK_INSET}px`)
       expect(windowEl.style.width).toBe(`${DOCK_WIDTH}px`)
       expect(windowEl.style.height).toBe(`${DOCK_HEIGHT}px`)
@@ -544,11 +575,14 @@ describe('LiteLayer', () => {
       expect(windowEl.style.width).toBe(`${DOCK_WIDTH}px`)
       expect(windowEl.style.height).toBe(`${DOCK_HEIGHT}px`)
 
-      // After the flush the --minimized class is gone and the shared 200ms
-      // transition is driving the window back to its original rect.
+      // After the flush the --minimized class is gone, the original rect is
+      // already the committed layout, and the FLIP transition drives the
+      // painted transform back to identity.
       await wrapper.vm.$nextTick()
       expect(windowEl.classList.contains('lite-layer__window--minimized')).toBe(false)
-      expect(windowEl.style.transition).toContain('top 200ms ease')
+      expect(windowEl.style.left).toBe(originalRect.left)
+      expect(windowEl.style.width).toBe(originalRect.width)
+      expect(windowEl.style.transition).toBe(transitionValue)
 
       // Once the transition completes the window rests at its original rect
       // and the dock item is gone.
@@ -616,8 +650,8 @@ describe('LiteLayer', () => {
       emitter.emit('minimize')
       await Promise.resolve()
       // withTransition writes the dock rect synchronously into inline style
-      // before yielding; capture it before the transitionend fallback fires.
-      expect(windowEl.style.transition).toContain('top 200ms ease')
+      // before yielding; verify it before the transitionend fallback fires.
+      expect(windowEl.style.transition).toBe(transitionValue)
       expect(windowEl.style.left).toBe('200px')
       expect(windowEl.style.top).toBe('180px')
 
@@ -671,7 +705,7 @@ describe('LiteLayer', () => {
       expect(windowEl.style.left).toBe('250px')
       expect(windowEl.style.top).toBe('160px')
       await wrapper.vm.$nextTick()
-      expect(windowEl.style.transition).toContain('top 200ms ease')
+      expect(windowEl.style.transition).toBe(transitionValue)
 
       vi.advanceTimersByTime(280)
       await wrapper.vm.$nextTick()
@@ -680,6 +714,145 @@ describe('LiteLayer', () => {
     } finally {
       vi.useRealTimers()
       restoreViewport()
+      layerManager.resetForTest()
+    }
+  })
+
+  test('minimize uses FLIP layout compression and survives a re-render without dropping the transition', async () => {
+    vi.useFakeTimers()
+    try {
+      const { wrapper, emitter } = await mountMinimizableLayer('flip-minimize-layer', 'Flip Minimize')
+      const windowEl = document.body.querySelector<HTMLElement>('.lite-layer__window')!
+      mockPaintedRect(windowEl, { top: 40, left: 60, width: 320, height: 240 })
+
+      emitter.emit('minimize')
+      // The final dock layout is committed immediately; the transition only
+      // drives compositor-friendly translate/scale from the inverse start.
+      expect(windowEl.style.transition).toBe(transitionValue)
+      expect(windowEl.style.left).toBe(DOCK_INSET + 'px')
+      expect(windowEl.style.width).toBe(DOCK_WIDTH + 'px')
+      expect(windowEl.style.height).toBe(DOCK_HEIGHT + 'px')
+      expect(windowEl.style.translate).toBe('0px 0px')
+      expect(windowEl.style.scale).toBe('1 1')
+      expect(windowEl.style.transformOrigin).toBe('0 0')
+      expect(windowEl.style.willChange).toBe('translate, scale')
+      expect(windowEl.classList.contains('lite-layer__window--minimized')).toBe(false)
+
+      // An unrelated prop update re-renders the template (and patches the
+      // reactive layout), but must not clobber the FLIP inline style.
+      await wrapper.setProps({ title: 'Flip Minimize Updated' })
+      expect(windowEl.textContent).toContain('Flip Minimize Updated')
+      expect(windowEl.style.transition).toBe(transitionValue)
+      expect(windowEl.style.left).toBe(DOCK_INSET + 'px')
+      expect(windowEl.style.width).toBe(DOCK_WIDTH + 'px')
+      expect(windowEl.style.translate).toBe('0px 0px')
+      expect(windowEl.style.scale).toBe('1 1')
+      expect(windowEl.classList.contains('lite-layer__window--minimized')).toBe(false)
+
+      // transitionend settles the animation synchronously and restores every
+      // inline property it borrowed for the FLIP.
+      windowEl.dispatchEvent(new TransitionEvent('transitionend', { bubbles: true }))
+      expect(windowEl.style.transition).toBe('')
+      expect(windowEl.style.translate).toBe('')
+      expect(windowEl.style.scale).toBe('')
+      expect(windowEl.style.transformOrigin).toBe('')
+      expect(windowEl.style.willChange).toBe('')
+
+      await wrapper.vm.$nextTick()
+      expect(windowEl.classList.contains('lite-layer__window--minimized')).toBe(true)
+      expect(minimizedDockItems()).toHaveLength(1)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+      layerManager.resetForTest()
+    }
+  })
+
+  test('minimizes and restores synchronously when reduced motion is preferred', async () => {
+    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true }))
+    vi.useFakeTimers()
+    try {
+      const { wrapper, emitter } = await mountMinimizableLayer('reduced-motion-layer', 'Reduced Motion')
+      const windowEl = document.body.querySelector<HTMLElement>('.lite-layer__window')!
+
+      emitter.emit('minimize')
+      expect(windowEl.style.transition).toBe('')
+      expect(windowEl.style.translate).toBe('')
+      expect(windowEl.style.scale).toBe('')
+      expect(windowEl.style.willChange).toBe('')
+      await wrapper.vm.$nextTick()
+      expect(windowEl.classList.contains('lite-layer__window--minimized')).toBe(true)
+      expect(minimizedDockItems()).toHaveLength(1)
+      expect(layerManager.getMinimizedGroups().size).toBe(1)
+
+      minimizedDockItems()[0].querySelector<HTMLButtonElement>('.lite-layer__icon-restore')?.click()
+      expect(windowEl.style.transition).toBe('')
+      expect(windowEl.style.translate).toBe('')
+      expect(windowEl.style.scale).toBe('')
+      await wrapper.vm.$nextTick()
+      await wrapper.vm.$nextTick()
+      expect(windowEl.classList.contains('lite-layer__window--minimized')).toBe(false)
+      expect(minimizedDockItems()).toHaveLength(0)
+      expect(windowEl.style.transition).toBe('')
+      expect(windowEl.style.translate).toBe('')
+      expect(windowEl.style.scale).toBe('')
+      expect(layerManager.getMinimizedGroups().size).toBe(0)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+      layerManager.resetForTest()
+    }
+  })
+
+  test('releases dock state when maximize interrupts an in-flight restore', async () => {
+    vi.useFakeTimers()
+    try {
+      const { wrapper, emitter } = await mountMinimizableLayer('interrupt-restore-layer', 'Interrupt Restore')
+      emitter.emit('minimize')
+      await Promise.resolve()
+      vi.advanceTimersByTime(280)
+      await wrapper.vm.$nextTick()
+      const windowEl = document.body.querySelector<HTMLElement>('.lite-layer__window')!
+      expect(minimizedDockItems()).toHaveLength(1)
+      expect(layerManager.getMinimizedGroups().size).toBe(1)
+      mockPaintedRect(windowEl, { top: 40, left: 60, width: 320, height: 240 })
+
+      minimizedDockItems()[0].querySelector<HTMLButtonElement>('.lite-layer__icon-restore')?.click()
+      await wrapper.vm.$nextTick()
+      expect(windowEl.style.transition).toBe(transitionValue)
+      expect(windowEl.style.translate).toBe('0px 0px')
+      expect(windowEl.style.scale).toBe('1 1')
+      expect(layerManager.getMinimizedGroups().size).toBe(1)
+
+      // Give the layer a real container size so maximizing is a genuine
+      // layout change (the FLIP must run instead of short-circuiting).
+      const layerEl = document.body.querySelector<HTMLElement>('.lite-layer')!
+      Object.defineProperty(layerEl, 'clientWidth', { configurable: true, value: 1024 })
+      Object.defineProperty(layerEl, 'clientHeight', { configurable: true, value: 768 })
+
+      // Maximize before the restore finishes: the cancelled restore must
+      // release its pending dock entry instead of leaving a ghost minimized.
+      emitter.emit('maximum')
+      expect(layerManager.getMinimizedGroups().size).toBe(0)
+      expect(windowEl.style.transition).toBe(transitionValue)
+      expect(windowEl.style.width).toBe('1024px')
+      expect(windowEl.style.translate).toBe('0px 0px')
+      expect(windowEl.style.scale).toBe('1 1')
+      await wrapper.vm.$nextTick()
+      expect(windowEl.querySelector('.lite-layer__icon-restore')).not.toBeNull()
+      expect(windowEl.querySelector('.lite-layer__icon-maximum')).toBeNull()
+
+      vi.advanceTimersByTime(280)
+      await wrapper.vm.$nextTick()
+      expect(layerManager.getMinimizedGroups().size).toBe(0)
+      expect(minimizedDockItems()).toHaveLength(0)
+      expect(windowEl.style.transition).toBe('')
+      expect(windowEl.style.translate).toBe('')
+      expect(windowEl.style.scale).toBe('')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
       layerManager.resetForTest()
     }
   })
@@ -736,8 +909,8 @@ describe('LiteLayer', () => {
       emitter.emit('minimize')
       await Promise.resolve()
       wrapper.unmount()
-      // Both the withTransition fallback (250ms) and the minimize fallback
-      // (225ms) would fire in this window; neither may re-register the layer.
+      // The withTransition fallback timer fires in this window and must not
+      // re-register or resurrect the unmounted layer.
       vi.advanceTimersByTime(400)
 
       expect(layerManager.getMinimizedGroups().size).toBe(0)
@@ -921,6 +1094,45 @@ describe('LiteLayer', () => {
         document.body.querySelector('.lite-layer__window-header .lite-layer__icon-restore')
       ).toBeNull()
     } finally {
+      wrapper.unmount()
+    }
+  })
+
+  test('keeps the dragged position when the layer re-renders mid-drag', async () => {
+    const { wrapper } = mountLayer({ id: 'drag-rerender-layer', title: 'Drag Rerender' })
+    await wrapper.vm.$nextTick()
+    await new Promise(requestAnimationFrame)
+    await wrapper.vm.$nextTick()
+
+    const header = document.body.querySelector<HTMLElement>('.lite-layer__window-header')!
+    const windowEl = document.body.querySelector<HTMLElement>('.lite-layer__window')!
+    const layerEl = document.body.querySelector<HTMLElement>('.lite-layer')!
+    Object.defineProperty(windowEl, 'offsetWidth', { configurable: true, value: 300 })
+    Object.defineProperty(windowEl, 'offsetHeight', { configurable: true, value: 200 })
+    Object.defineProperty(windowEl, 'offsetLeft', { configurable: true, value: 50 })
+    Object.defineProperty(windowEl, 'offsetTop', { configurable: true, value: 60 })
+    Object.defineProperty(layerEl, 'clientWidth', { configurable: true, value: 1000 })
+    Object.defineProperty(layerEl, 'clientHeight', { configurable: true, value: 800 })
+
+    try {
+      header.dispatchEvent(
+        new MouseEvent('mousedown', { bubbles: true, button: 0, clientX: 100, clientY: 100 })
+      )
+      document.dispatchEvent(new MouseEvent('mousemove', { clientX: 250, clientY: 190 }))
+      await new Promise(requestAnimationFrame)
+
+      expect(windowEl.style.left).toBe('200px')
+      expect(windowEl.style.top).toBe('150px')
+
+      // An unrelated prop update forces the window :style binding to patch
+      // again while the drag is still active.
+      await wrapper.setProps({ title: 'Drag Rerender Updated' })
+      await wrapper.vm.$nextTick()
+
+      expect(windowEl.style.left).toBe('200px')
+      expect(windowEl.style.top).toBe('150px')
+    } finally {
+      document.dispatchEvent(new MouseEvent('mouseup'))
       wrapper.unmount()
     }
   })

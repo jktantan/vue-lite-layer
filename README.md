@@ -363,6 +363,13 @@ pnpm test       # 单元测试与类型检查
 pnpm lib:build  # 构建发布产物
 ```
 
+#### 发布流程
+
+- `dev` 用于日常开发与集成，不发布到 npm；请勿从 `dev` 或其他分支发布。
+- 发布前在 `dev` 上更新 `package.json` 的 `version` 并运行 `pnpm test` 验证，验证通过后再将 `dev` 合入 `main`。
+- 只有在该 `main` 对应提交上创建并发布**非预发布**的 GitHub Release（标签为 `vX.Y.Z`，例如 `v1.3.4`）才会触发 npmjs 发布；预发布 Release 会被跳过，标签不是 `vX.Y.Z`、与 `package.json` 版本不一致或提交不属于 `main` 时均不会发布。工作流 `.github/workflows/publish-npm.yml` 校验通过后会运行测试并发布 `vue-lite-layer`。
+- 发布前需在仓库的 Settings → Secrets and variables → Actions 中配置具有 npm 发布权限的 `NPM_TOKEN` secret；工作流仅通过它注入 `NODE_AUTH_TOKEN`，不会写死或输出令牌。
+
 ### 许可证
 
 [Apache-2.0](https://github.com/jktantan/vue-lite-layer/blob/main/LICENSE)
@@ -703,6 +710,13 @@ pnpm dev        # local playground
 pnpm test       # unit tests and type checks
 pnpm lib:build  # build distributable assets
 ```
+
+#### Release process
+
+- `dev` is used for day-to-day development and integration and never publishes to npm; do not publish from `dev` or any other branch.
+- Before releasing, update `version` in `package.json` on `dev` and verify with `pnpm test`; once verified, merge `dev` into `main`.
+- Publishing to npmjs is triggered only when a **non-prerelease** GitHub Release with tag `vX.Y.Z` (for example `v1.3.4`) is created and published on the corresponding `main` commit. Prerelease releases are skipped; nothing is published if the tag is not `vX.Y.Z`, the tag does not match the `package.json` version, or the tagged commit is not on `main`. The `.github/workflows/publish-npm.yml` workflow validates these conditions, then runs the tests and publishes `vue-lite-layer`.
+- Before releasing, configure an `NPM_TOKEN` secret with npm publish permission under repository Settings → Secrets and variables → Actions; the workflow uses it only to inject `NODE_AUTH_TOKEN` and never hardcodes or prints the token.
 
 ### License
 

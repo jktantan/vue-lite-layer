@@ -21,6 +21,11 @@ export interface LayerCloseController {
  * Keeping this out of the render component makes all close entry points
  * (header, shade, Escape, footer and service calls) follow exactly the same
  * guard, animation fallback and cleanup sequence.
+ *
+ * Close intents that arrive while a guard is pending are coalesced onto the
+ * latest intent: if the active guard is rejected, the newest queued context is
+ * evaluated next. Every queued caller settles only after that hand-off has
+ * been processed, so a returned Promise keeps reflecting real close progress.
  */
 export const useLayerClose = (
   options: CloseLifecycleOptions,
@@ -31,9 +36,6 @@ export const useLayerClose = (
   const leaveAnim = ref(false)
   const isUnmounted = ref(false)
   let closePending = false
-  // When a guard is async, additional close intents that arrive during the
-  // pending guard are coalesced: only the most recent context is honored, but
-  // every caller receives a Promise so they can still observe completion.
   let pendingContext: LayerCloseContext | null = null
   let pendingResolvers: Array<() => void> = []
   let closeContext: LayerCloseContext = { reason: 'programmatic' }
@@ -78,16 +80,93 @@ export const useLayerClose = (
     closeFallbackTimer = setTimeout(finalizeClose, LEAVE_ANIMATION_FALLBACK_MS)
   }
 
-  const requestClose = async (context: LayerCloseContext): Promise<void> => {
-    if (isUnmounted.value) return
-    if (leaveAnim.value) {
-      // Leave animation has already started; nothing to do but resolve so the
-      // caller's await does not hang.
-      return
+  const runCloseQueue = async (
+    initialContext: LayerCloseContext,
+    resolveInitial: () => void
+  ): Promise<void> => {
+    closePending = true
+    let context: LayerCloseContext = initialContext
+    let settleCurrent = resolveInitial
+    let carriedResolvers: Array<() => void> = []
+
+    try {
+      while (true) {
+        let allowed = true
+        try {
+          // No guard means no asynchronous boundary: callers can immediately
+          // observe the leave state and animation fallback timer.
+          allowed = options.beforeClose ? (await options.beforeClose(context)) !== false : true
+        } catch (error) {
+          // A rejected guard cancels closing while avoiding an unhandled promise.
+          console.error('[vue-lite-layer] beforeClose rejected', error)
+          allowed = false
+        }
+
+        const queuedResolvers = pendingResolvers
+        const nextContext = pendingContext
+        pendingResolvers = []
+        pendingContext = null
+
+        if (isUnmounted.value) {
+          settleCurrent()
+          for (const resolve of queuedResolvers) resolve()
+          return
+        }
+
+        if (allowed && !leaveAnim.value) {
+          closeContext = context
+          // A throwing onClose is a user bug; it must not be mistaken for a
+          // rejected beforeClose guard, which would keep the layer open forever.
+          try {
+            options.onClose?.(context)
+          } catch (error) {
+            console.error('[vue-lite-layer] onClose failed', error)
+          }
+          beginClose()
+        }
+
+        settleCurrent()
+
+        // Once a close has started, newer intents are coalesced into it.
+        // Otherwise, if a newer intent arrived during a rejected guard, hand
+        // off to it and keep its callers (plus any superseded ones) pending.
+        if (allowed || leaveAnim.value || isUnmounted.value || !nextContext) {
+          for (const resolve of queuedResolvers) resolve()
+          return
+        }
+
+        const nextResolve = queuedResolvers.pop()
+        if (!nextResolve) {
+          // Defensive fallback: a pending context should always have a resolver.
+          for (const resolve of queuedResolvers) resolve()
+          return
+        }
+        carriedResolvers = carriedResolvers.concat(queuedResolvers)
+        const carried = carriedResolvers
+        carriedResolvers = []
+        settleCurrent = () => {
+          nextResolve()
+          for (const resolve of carried) resolve()
+        }
+        context = nextContext!
+      }
+    } finally {
+      closePending = false
+      // If an unexpected error escaped above, never leave callers hanging.
+      settleCurrent()
+      for (const resolve of carriedResolvers) resolve()
+      for (const resolve of pendingResolvers) resolve()
+      pendingResolvers = []
+      pendingContext = null
+    }
+  }
+
+  const requestClose = (context: LayerCloseContext): Promise<void> => {
+    if (isUnmounted.value || leaveAnim.value) {
+      // Already unmounted or leaving: resolve so callers' await does not hang.
+      return Promise.resolve()
     }
 
-    // Already mid-guard: remember the latest context and queue a resolver so
-    // the caller still gets a Promise that settles when the cascade finishes.
     if (closePending) {
       pendingContext = context
       return new Promise<void>((resolve) => {
@@ -95,42 +174,9 @@ export const useLayerClose = (
       })
     }
 
-    closePending = true
-    try {
-      // No guard means no asynchronous boundary: callers can immediately
-      // observe the leave state and animation fallback timer.
-      const allowed = options.beforeClose ? await options.beforeClose(context) : true
-      if (allowed === false) {
-        // Guard rejected this intent: any newer intent that arrived during the
-        // await still gets processed below in the same try/finally cycle.
-        return
-      }
-      closeContext = context
-      // A throwing onClose is a user bug; it must not be mistaken for a
-      // rejected beforeClose guard, which would keep the layer open forever.
-      try {
-        options.onClose?.(context)
-      } catch (error) {
-        console.error('[vue-lite-layer] onClose failed', error)
-      }
-      beginClose()
-    } catch (error) {
-      // A rejected guard cancels closing while avoiding an unhandled promise.
-      console.error('[vue-lite-layer] beforeClose rejected', error)
-    } finally {
-      closePending = false
-      // Drain anything queued while we were awaiting the guard. We resolve the
-      // queued resolvers first so callers awaiting them don't deadlock, then
-      // recursively process the most recent intent.
-      const queuedResolvers = pendingResolvers
-      const nextContext = pendingContext
-      pendingResolvers = []
-      pendingContext = null
-      for (const resolve of queuedResolvers) resolve()
-      if (nextContext) {
-        await requestClose(nextContext)
-      }
-    }
+    return new Promise<void>((resolve) => {
+      void runCloseQueue(context, resolve)
+    })
   }
 
   return {
