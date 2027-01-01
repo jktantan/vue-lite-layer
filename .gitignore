@@ -38,3 +38,4 @@ nul
 # Local agent tool state
 .dsh-meow/
 .structgraph/
+.agent-teams/
