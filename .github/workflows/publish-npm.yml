@@ -1,0 +1,93 @@
+name: Publish to npm
+
+# 仅当 GitHub Release 以正式版（非预发布）发布时触发；分支推送与 PR 均不会发布。
+# Only a published, non-prerelease GitHub Release triggers publishing; branch updates and PRs never do.
+on:
+  release:
+    types: [published]
+
+# 最小权限：只读仓库内容，并写入 id-token 以生成 npm provenance。
+# Least privilege: read repository contents and mint an OIDC token for npm provenance.
+permissions:
+  contents: read
+  id-token: write
+
+# 同一时间只运行一个发布任务，且不打断正在进行的发布。
+# Allow a single in-flight publish and never cancel a running release.
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # 预发布 Release 在任务层直接跳过。
+    # Prerelease releases are skipped at the job level.
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          # 需要完整历史，才能校验标签提交是否属于 main。
+          # Full history is required to verify that the tag commit belongs to main.
+          fetch-depth: 0
+
+      - name: Fetch main branch
+        run: git fetch origin main
+
+      - name: Validate release tag, version and branch
+        # 校验顺序：标签必须是稳定版 vX.Y.Z，标签版本必须与 package.json 完全一致，
+        # 标签提交必须是 origin/main 的祖先。任一校验失败都在安装、构建和发布前终止。
+        # Checks: the tag must be a stable vX.Y.Z, its version must exactly match
+        # package.json, and the tagged commit must be an ancestor of origin/main.
+        # Any failure stops the workflow before install, build and publish.
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '$RELEASE_TAG' must match stable semver vX.Y.Z."
+            exit 1
+          fi
+          PACKAGE_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          if [[ "${RELEASE_TAG#v}" != "$PACKAGE_VERSION" ]]; then
+            echo "::error::Release tag '$RELEASE_TAG' does not match package.json version '$PACKAGE_VERSION'."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Release tag '$RELEASE_TAG' does not point to a commit on main."
+            exit 1
+          fi
+
+      - name: Setup pnpm
+        # 版本取自 package.json 的 packageManager 字段，与本地开发环境保持一致。
+        # Version comes from the `packageManager` field in package.json.
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          # 仓库未提交 pnpm-lock.yaml，缺少可哈希的 lockfile，因此不启用缓存。
+          # pnpm-lock.yaml is not committed, so there is no lockfile to hash and caching stays off.
+          package-manager-cache: false
+
+      - name: Install dependencies
+        # pnpm-lock.yaml 未纳入版本控制，因此不能使用 --frozen-lockfile。
+        # pnpm-lock.yaml is not tracked, so a frozen lockfile install would fail.
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Publish to npm
+        # prepublishOnly 会构建发布产物，无需重复构建，也不会跳过现有发布脚本。
+        # prepublishOnly builds the distributable assets; do not duplicate or skip it.
+        # 令牌仅通过 secrets.NPM_TOKEN 注入 NODE_AUTH_TOKEN，不写死也不输出。
+        # The token is injected solely from secrets.NPM_TOKEN; it is never hardcoded or printed.
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: pnpm publish --access public --provenance --no-git-checks
